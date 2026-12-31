@@ -1,0 +1,115 @@
+name: Build & Release Gaviota
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact_name: Gaviota-linux-x86_64
+            binary_path: dist/Gaviota
+            asset_name: Gaviota-linux-x86_64
+          - os: windows-latest
+            artifact_name: Gaviota-windows-x86_64
+            binary_path: dist/Gaviota.exe
+            asset_name: Gaviota-windows-x86_64.exe
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Linux Qt runtime dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libegl1 libxkbcommon0 libxcb-cursor0 libgl1
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller pytest
+          pip install -e .
+
+      - name: Run tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: pytest -q
+
+      - name: Build standalone executable
+        run: pyinstaller --clean --noconfirm gaviota.spec
+
+      - name: Rename binary for release
+        shell: bash
+        run: cp "${{ matrix.binary_path }}" "${{ matrix.asset_name }}"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: ${{ matrix.asset_name }}
+
+  build-android:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Stage mobile build directory
+        run: |
+          mkdir -p android_build/assets
+          cp mobile/main.py android_build/main.py
+          cp mobile/buildozer.spec android_build/buildozer.spec
+          cp -r src/gaviota android_build/gaviota
+          cp assets/logo.png android_build/assets/logo.png
+
+      - name: Build Android APK with Buildozer
+        uses: ArtemSBulgakov/buildozer-action@v1
+        with:
+          workdir: android_build
+          buildozer_version: stable
+          command: buildozer android debug
+
+      - name: Rename APK for release
+        run: |
+          APK_PATH=$(ls android_build/bin/*.apk | head -n 1)
+          cp "$APK_PATH" Gaviota-android.apk
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Gaviota-android
+          path: Gaviota-android.apk
+
+  release:
+    needs: [build-desktop, build-android]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-assets/*
